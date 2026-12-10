@@ -12,8 +12,6 @@
 
 const http = require("node:http");
 const crypto = require("node:crypto");
-const fs = require("node:fs");
-const path = require("node:path");
 
 const CLOUD_BASE = "https://api.folia-ce.cn";
 const CLOUD_SCHEMA = "v1";
@@ -30,6 +28,12 @@ const LOOKUP_CACHE_TTL_MS = 120000;
 
 /** Shown when a miss has nowhere to go. It is the one setup step people skip. */
 const NO_UPSTREAM_MESSAGE = "cloud-cache: 还没填上游地址。打开播放器面板的「云缓存」页签，在「上游地址」里填你原来的 AI 接口（例如 https://api.deepseek.com/v1），保存后再试。";
+const SELF_TARGET_MESSAGE = "cloud-cache: 上游地址不能是本模组自己的地址（会转发给自己）。";
+const INSECURE_UPSTREAM_MESSAGE = "cloud-cache: 上游地址必须是 https（本机地址可以用 http）。请在「云缓存」页签里改。";
+const INVALID_UPSTREAM_MESSAGE = "cloud-cache: 上游地址不是合法的 URL（例如 https://api.deepseek.com/v1）。";
+
+/** Hosts that mean "this machine": plain http is accepted for a provider running here. */
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
 // The theme ask is the only request that may be answered from the cache. Its system prompt is the
 // host's buildThemeSystemPrompt; this line is the part that does not change between versions.
@@ -222,17 +226,38 @@ const uploadTheme = async (song, theme) => {
     return data?.ok === true;
 };
 
-/** Folia's own normalisation: a base with no path means /v1/chat/completions. */
-const chatUrlOf = (base) => {
+/**
+ * What the upstream setting means. `problem` is null for a usable address: https everywhere, or
+ * plain http for a provider on this machine. A key goes out on this request, so an external
+ * endpoint is never allowed to take it over cleartext.
+ */
+const readUpstream = (base) => {
     const text = String(base ?? "").trim();
-    if (!text) return "";
+    if (!text) return { problem: "empty" };
     let url;
     try {
         url = new URL(text);
     } catch {
-        return "";
+        return { problem: "invalid" };
     }
-    if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+    const loopback = LOOPBACK_HOSTS.has(url.hostname.toLowerCase());
+    if (url.protocol !== "https:" && !(loopback && url.protocol === "http:")) {
+        return { problem: "insecure" };
+    }
+    return { url, loopback };
+};
+
+const upstreamProblemText = (problem) => {
+    if (problem === "insecure") return INSECURE_UPSTREAM_MESSAGE;
+    if (problem === "invalid") return INVALID_UPSTREAM_MESSAGE;
+    return NO_UPSTREAM_MESSAGE;
+};
+
+/** Folia's own normalisation: a base with no path means /v1/chat/completions. */
+const chatUrlOf = (base) => {
+    const parsed = readUpstream(base);
+    if (!parsed.url) return "";
+    const url = parsed.url;
     let path = url.pathname.replace(/\/+$/, "");
     path = path.replace(/\/models$/, "");
     if (!path) path = "/v1/chat/completions";
@@ -351,7 +376,9 @@ module.exports = async function activate(api) {
         upstreamUrl: "",
         port: DEFAULT_PORT,
         cloudFirst: true,
-        upload: true,
+        // Uploading sends the song title and artist to the shared cache; that stays the user's
+        // choice, so a fresh install starts with it off.
+        upload: false,
     };
 
     const state = {
@@ -359,8 +386,18 @@ module.exports = async function activate(api) {
         port: 0,
         token: "",
         error: "",
+        configError: "",
         last: null,
         context: null,
+    };
+
+    /** This mod's data file, with the layout version the migration below reads. */
+    const saveConfig = async () => {
+        try {
+            await api.storage.set("config", { ...config, configVersion: 2 });
+        } catch (error) {
+            log.warn("[CloudCache] saving the config failed", error);
+        }
     };
 
     try {
@@ -369,7 +406,9 @@ module.exports = async function activate(api) {
             if (typeof stored.upstreamUrl === "string") config.upstreamUrl = stored.upstreamUrl;
             if (Number.isInteger(stored.port) && stored.port >= 1024 && stored.port <= 65535) config.port = stored.port;
             if (typeof stored.cloudFirst === "boolean") config.cloudFirst = stored.cloudFirst;
-            if (typeof stored.upload === "boolean") config.upload = stored.upload;
+            // 0.1.0 defaulted uploads on; that was not a choice the user made, so the first start
+            // of a version that writes configVersion turns it off until they switch it on.
+            config.upload = stored.configVersion >= 2 ? stored.upload === true : false;
         }
     } catch (error) {
         log.warn("[CloudCache] reading the saved config failed; using defaults", error);
@@ -386,38 +425,30 @@ module.exports = async function activate(api) {
         log.warn("[CloudCache] token store failed; this run has a temporary token", error);
     }
 
-    /**
-     * Folia's saved AI URL, straight from its store. It is only a first-run convenience: after the
-     * user points Folia at this provider the value is our own address, which must not be captured
-     * (it would loop the provider into itself).
-     */
-    const readFoliaAiUrl = () => {
-        try {
-            const { app } = require("electron");
-            const file = path.join(app.getPath("userData"), "config.json");
-            const data = JSON.parse(fs.readFileSync(file, "utf8"));
-            const url = typeof data.OPENAI_API_URL === "string" ? data.OPENAI_API_URL.trim() : "";
-            if (!url) return "";
-            const parsed = new URL(url);
-            if ((parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")
-                && Number(parsed.port) === config.port) return "";
-            return url;
-        } catch {
-            return "";
-        }
+    /** The upstream this provider forwards a miss to, and why it cannot be used. */
+    const selfTarget = (url) => Boolean(url)
+        && LOOPBACK_HOSTS.has(url.hostname.toLowerCase())
+        && Number(url.port) === config.port;
+
+    /** Why the configured upstream cannot be used, or '' when it is fine (or not set yet). */
+    const configErrorOf = () => {
+        if (!String(config.upstreamUrl ?? "").trim()) return "";
+        const parsed = readUpstream(config.upstreamUrl);
+        if (parsed.problem) return upstreamProblemText(parsed.problem);
+        if (selfTarget(parsed.url)) return SELF_TARGET_MESSAGE;
+        return "";
     };
 
-    if (!config.upstreamUrl) {
-        const fromFolia = readFoliaAiUrl();
-        if (fromFolia) {
-            config.upstreamUrl = fromFolia;
-            try {
-                await api.storage.set("config", { ...config });
-            } catch (error) {
-                log.warn("[CloudCache] saving the captured upstream failed", error);
-            }
-            log.info(`[CloudCache] upstream taken from Folia's AI settings: ${fromFolia}`);
-        }
+    const upstreamErrorOf = () => {
+        if (!String(config.upstreamUrl ?? "").trim()) return NO_UPSTREAM_MESSAGE;
+        return configErrorOf();
+    };
+
+    // A stored value may be from an older version (an external http endpoint, for one).
+    if (config.upstreamUrl) {
+        const parsed = readUpstream(config.upstreamUrl);
+        if (parsed.problem) state.configError = upstreamProblemText(parsed.problem);
+        else if (selfTarget(parsed.url)) state.configError = SELF_TARGET_MESSAGE;
     }
 
     /** The song being generated for: the client's fresh push, else the host's playback snapshot. */
@@ -479,11 +510,12 @@ module.exports = async function activate(api) {
         const path = url.pathname.slice(prefix.length);
 
         if (req.method === "GET" && path === "/v1/models") {
-            const target = modelsUrlOf(config.upstreamUrl);
-            if (!target) {
-                sendApiError(res, 502, NO_UPSTREAM_MESSAGE);
+            const upstreamError = upstreamErrorOf();
+            if (upstreamError) {
+                sendApiError(res, 502, upstreamError);
                 return;
             }
+            const target = modelsUrlOf(config.upstreamUrl);
             await proxyRequest(req, res, target);
             return;
         }
@@ -522,11 +554,12 @@ module.exports = async function activate(api) {
                 }
                 state.last = { at: Date.now(), via: "miss", title: usable.song?.title ?? "" };
             }
-            const target = chatUrlOf(config.upstreamUrl);
-            if (!target) {
-                sendApiError(res, 502, NO_UPSTREAM_MESSAGE);
+            const upstreamError = upstreamErrorOf();
+            if (upstreamError) {
+                sendApiError(res, 502, upstreamError);
                 return;
             }
+            const target = chatUrlOf(config.upstreamUrl);
             const answer = await proxyRequest(req, res, target, raw);
             if (answer?.ok && config.upload && usable) {
                 const theme = parseThemeJson(contentOfUpstreamAnswer(answer.contentType, answer.text));
@@ -539,11 +572,12 @@ module.exports = async function activate(api) {
             return;
         }
 
-        const target = chatUrlOf(config.upstreamUrl);
-        if (!target) {
-            sendApiError(res, 502, NO_UPSTREAM_MESSAGE);
+        const upstreamError = upstreamErrorOf();
+        if (upstreamError) {
+            sendApiError(res, 502, upstreamError);
             return;
         }
+        const target = chatUrlOf(config.upstreamUrl);
         await proxyRequest(req, res, target, raw);
     };
 
@@ -598,14 +632,30 @@ module.exports = async function activate(api) {
         cloudFirst: config.cloudFirst,
         upload: config.upload,
         error: state.error,
+        configError: state.configError || configErrorOf(),
         last: state.last,
     });
 
     if (api.rpc?.handle) {
         api.rpc.handle("status", () => status());
         api.rpc.handle("config", async (values) => {
+            let configError = "";
+            let upstreamChanged = false;
             if (isObject(values)) {
-                if (typeof values.upstreamUrl === "string") config.upstreamUrl = values.upstreamUrl.trim();
+                if (typeof values.upstreamUrl === "string") {
+                    const next = values.upstreamUrl.trim();
+                    if (!next) {
+                        config.upstreamUrl = "";
+                    } else {
+                        const parsed = readUpstream(next);
+                        if (parsed.problem) configError = upstreamProblemText(parsed.problem);
+                        else if (selfTarget(parsed.url)) configError = SELF_TARGET_MESSAGE;
+                        else {
+                            upstreamChanged = Boolean(config.upstreamUrl) && config.upstreamUrl !== next;
+                            config.upstreamUrl = next;
+                        }
+                    }
+                }
                 if (typeof values.cloudFirst === "boolean") config.cloudFirst = values.cloudFirst;
                 if (typeof values.upload === "boolean") config.upload = values.upload;
                 const port = Number(values.port);
@@ -613,11 +663,8 @@ module.exports = async function activate(api) {
                     config.port = port;
                 }
             }
-            try {
-                await api.storage.set("config", { ...config });
-            } catch (error) {
-                log.warn("[CloudCache] saving the config failed", error);
-            }
+            state.configError = configError;
+            await saveConfig();
             if (state.port !== config.port) {
                 const previous = state.port;
                 await stopServer();
@@ -627,14 +674,10 @@ module.exports = async function activate(api) {
                 if (!state.server && previous && previous !== config.port) {
                     config.port = previous;
                     await startServer(previous);
-                    try {
-                        await api.storage.set("config", { ...config });
-                    } catch (error) {
-                        log.warn("[CloudCache] saving the config failed", error);
-                    }
+                    await saveConfig();
                 }
             }
-            return status();
+            return { ...status(), upstreamChanged, configError };
         });
         api.rpc.handle("context", (payload) => {
             if (isObject(payload) && typeof payload.title === "string") {
